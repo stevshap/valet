@@ -1050,6 +1050,67 @@ test('home assistant thermostat: says whether it is holding or on a schedule, on
   assert.equal(await note({ preset_mode: 'hold' }), 'Held until you change it');
 });
 
+const coverHA = (entity: object, seen: { url: string; body?: unknown }[] = []) => make(homeassistant, { url: 'http://ha', token: 'x', covers: { blinds: { entity: 'cover.blinds', title: 'Blinds' } } }, fake((url, init) => {
+  seen.push({ url, body: init.body ? JSON.parse(init.body as string) : undefined });
+  return url.endsWith('/api/states') ? [entity] : {};
+}));
+
+test('home assistant cover: Open/Close/Stop, and a slider only when a position is reported', async () => {
+  const card: any = await coverHA({ entity_id: 'cover.blinds', state: 'closed', attributes: { friendly_name: 'Blinds', current_position: 20 } }).widgets.blinds.fetch();
+  valid(card);
+  assert.equal(card.title, 'Blinds');
+  assert.deepEqual(card.items.map((i: any) => [i.label, i.kind, i.value]), [['Open', 'button', 'Open'], ['Close', 'button', 'Close'], ['Stop', 'button', 'Stop'], ['Position', 'slider', 20]]);
+  assert.equal(card.items[0].sub, 'Closed');
+  assert.deepEqual(card.items[3].args, { entity_id: 'cover.blinds', service: 'set_cover_position' });
+  const noPos: any = await coverHA({ entity_id: 'cover.blinds', state: 'open', attributes: { friendly_name: 'Blinds' } }).widgets.blinds.fetch();
+  assert.equal(noPos.items.length, 3, 'no slider without a reported position');
+});
+
+test('home assistant cover: only open/close/stop/set_cover_position, and only a cover listed under covers', async () => {
+  const seen: { url: string; body?: any }[] = [], ha = coverHA({ entity_id: 'cover.blinds', state: 'closed', attributes: { friendly_name: 'Blinds', current_position: 0 } }, seen), run = ha.actions!.cover.run;
+  await run({ entity_id: 'cover.blinds', service: 'open_cover' });
+  await run({ entity_id: 'cover.blinds', service: 'set_cover_position', value: 50 });
+  const posted = seen.filter(s => s.body).map(s => [s.url.split('/services/')[1], s.body]);
+  assert.deepEqual(posted, [['cover/open_cover', { entity_id: 'cover.blinds' }], ['cover/set_cover_position', { entity_id: 'cover.blinds', position: 50 }]]);
+  await assert.rejects(Promise.resolve(run({ entity_id: 'cover.other', service: 'open_cover' })), /isn't a cover on the page/);
+  await assert.rejects(Promise.resolve(run({ entity_id: 'cover.blinds', service: 'set_cover_position' })), /what position/);
+  await assert.rejects(Promise.resolve(run({ entity_id: 'cover.blinds', service: 'toggle' } as any)), /isn't something Valet's buttons do/);
+  assert.equal(ha.tools!.home_cover.access, 'control');
+  assert.match((await ha.tools!.home_cover.confirm!({ entity_id: 'cover.blinds', service: 'close_cover' })).title, /Close Blinds/);
+  assert.throws(() => homeassistant.config.parse({ url: 'http://ha', token: 'x', covers: { a: { entity: 'light.x' } } }));
+});
+
+const timerHA = (entity: object, seen: { url: string; body?: unknown }[] = []) => make(homeassistant, { url: 'http://ha', token: 'x', timers: { laundry: { entity: 'timer.laundry', title: 'Laundry' } } }, fake((url, init) => {
+  seen.push({ url, body: init.body ? JSON.parse(init.body as string) : undefined });
+  return url.endsWith('/api/states') ? [entity] : {};
+}));
+
+test('home assistant timer: a line to start it, Cancel while it runs, and time left as its note', async () => {
+  const idle: any = await timerHA({ entity_id: 'timer.laundry', state: 'idle', attributes: { friendly_name: 'Laundry' } }).widgets.laundry.fetch();
+  valid(idle);
+  assert.deepEqual([idle.title, idle.items, idle.buttons, idle.note], ['Laundry', [], undefined, undefined]);
+  assert.deepEqual(idle.add, { placeholder: 'Start for… (hh:mm:ss)', action: 'timer_start', args: { entity_id: 'timer.laundry' }, arg: 'duration', max: 8 });
+  const finishesAt = new Date(Date.now() + 5 * 60_000).toISOString();
+  const active: any = await timerHA({ entity_id: 'timer.laundry', state: 'active', attributes: { friendly_name: 'Laundry', finishes_at: finishesAt } }).widgets.laundry.fetch();
+  assert.match(active.note, /left$/);
+  assert.equal(active.buttons[0].action, 'timer_cancel');
+  const paused: any = await timerHA({ entity_id: 'timer.laundry', state: 'paused', attributes: { friendly_name: 'Laundry', remaining: '00:03:00' } }).widgets.laundry.fetch();
+  assert.match(paused.note, /left, paused$/);
+});
+
+test('home assistant timer: only start (hh:mm:ss) and cancel, and only a timer listed under timers', async () => {
+  const seen: { url: string; body?: any }[] = [], ha = timerHA({ entity_id: 'timer.laundry', state: 'idle', attributes: { friendly_name: 'Laundry' } }, seen);
+  await ha.actions!.timer_start.run({ entity_id: 'timer.laundry', duration: '00:05:00' });
+  await ha.actions!.timer_cancel.run({ entity_id: 'timer.laundry' });
+  const posted = seen.filter(s => s.body).map(s => [s.url.split('/services/')[1], s.body]);
+  assert.deepEqual(posted, [['timer/start', { entity_id: 'timer.laundry', duration: '00:05:00' }], ['timer/cancel', { entity_id: 'timer.laundry' }]]);
+  await assert.rejects(Promise.resolve(ha.actions!.timer_start.run({ entity_id: 'timer.other', duration: '00:05:00' })), /isn't a timer on the page/);
+  assert.equal(ha.actions!.timer_start.input.safeParse({ entity_id: 'timer.laundry', duration: '5 minutes' }).success, false);
+  assert.equal(ha.tools!.home_timer.access, 'control');
+  assert.match((await ha.tools!.home_timer.confirm!({ entity_id: 'timer.laundry', service: 'cancel' })).title, /Cancel Laundry/);
+  assert.throws(() => homeassistant.config.parse({ url: 'http://ha', token: 'x', timers: { a: { entity: 'light.x' } } }));
+});
+
 test('repository: traffic sums views per day across repos and ranks where visitors came from', async () => {
   const day = (d: number) => `2026-11-0${d}T00:00:00Z`;
   const ctx = fake(url => {

@@ -5,6 +5,10 @@ Notable changes to Valet. The format follows [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+
+- Home Assistant: `covers` give a `cover.*` entity (blinds, a shade, a garage door) its own widget with Open, Close and Stop, and a slider to set position when the entity reports one. `timers` give a `timer.*` entity a widget to start it with a typed duration and cancel it, with time left shown while it runs or sits paused. Both are allow-listed like `thermostats`: only the entities you list, and only the services their own buttons use (`open_cover`/`close_cover`/`stop_cover`/`set_cover_position`, `start`/`cancel`), never an arbitrary service call.
+
 ## [0.9.2] - 2026-12-06
 
 ### Security

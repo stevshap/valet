@@ -3,10 +3,14 @@
 import { z } from 'zod';
 import { withUnit } from '../shared/format.ts';
 import { defineIntegration, fmt, type BackupJob, type Command, type Instance, type Widget } from '../server/core.ts';
-import type { Control, ThermostatCard, ThermostatMode } from '../shared/cards.ts';
+import type { Control, ControlsCard, ThermostatCard, ThermostatMode } from '../shared/cards.ts';
 
 const PRESS = new Set(['scene', 'script', 'button', 'input_button', 'automation']);
 const TOGGLE = new Set(['light', 'switch', 'input_boolean', 'fan', 'media_player', 'climate', 'humidifier', 'siren', 'remote']);
+// only what the page's buttons do: never an arbitrary service (unlock, set_cover_position on any cover…) on something
+// shown on a card. `press`, `cover` and `timer` all refuse a domain.service pair that isn't listed here.
+const OK: Record<string, string[]> = { vacuum: ['start', 'pause', 'return_to_base', 'locate'], button: ['press'], input_button: ['press'],
+  automation: ['trigger'], scene: ['turn_on'], script: ['turn_on'], cover: ['open_cover', 'close_cover', 'stop_cover', 'set_cover_position'], timer: ['start', 'cancel'] };
 
 // a row's small picture: what HA's own mdi icon suggests, else the device class, else the domain
 const HINTS: [RegExp, string][] = [[/solar|sun|weather-sunny/, 'sun'], [/washing-machine|tumble-dryer|dishwasher/, 'washer'], [/garage/, 'garage'], [/lock-open/, 'unlock'], [/lock/, 'lock'],
@@ -59,10 +63,22 @@ export default defineIntegration({
       modes: z.array(z.string()).optional(),
       unit: z.enum(['C', 'F']).optional(),
     })).default({}),
+    // each entry becomes a widget `<instance>.<key>`: Open/Close/Stop for a cover (blinds, a shade, a garage door),
+    // plus a slider to set position if the entity reports `current_position`
+    covers: z.record(z.string(), z.object({
+      entity: z.string().regex(/^cover\./, 'a cover entity'),
+      title: z.string().optional(),
+    })).default({}),
     // each entry becomes a to-do widget `<instance>.<key>`: one of Home Assistant's to-do lists (todo.*, e.g. the
     // shopping list), ticked off and added to from the card
     todos: z.record(z.string(), z.object({
       entity: z.string().regex(/^todo\.\w+$/, 'a todo entity'),
+      title: z.string().optional(),
+    })).default({}),
+    // each entry becomes a widget `<instance>.<key>`: start a timer with a typed duration (hh:mm:ss) and cancel it;
+    // time left shows on the card while it runs or sits paused
+    timers: z.record(z.string(), z.object({
+      entity: z.string().regex(/^timer\./, 'a timer entity'),
       title: z.string().optional(),
     })).default({}),
     // each entry becomes a 3D floor plan widget `<instance>.<key>`: rooms come from a robot vacuum's map camera
@@ -100,7 +116,8 @@ export default defineIntegration({
     const names = new Map(Object.values(cfg.cards).flatMap(c => c.entities).flatMap(e => typeof e === 'string' || !e.name ? [] : [[e.id, e.name] as const]));
     const icons = new Map(Object.values(cfg.cards).flatMap(c => c.entities).flatMap(e => typeof e === 'string' || !e.icon ? [] : [[e.id, e.icon] as const]));
     const planEntities = Object.values(cfg.floorplans).flatMap(f => [...Object.values(f.rooms).flat(), ...(f.vacuum ? [f.vacuum] : [])]);
-    const allowed = new Set([...Object.values(cfg.cards).flatMap(ids), ...cfg.controllable, ...planEntities, ...Object.values(cfg.thermostats).map(t => t.entity)]);
+    const allowed = new Set([...Object.values(cfg.cards).flatMap(ids), ...cfg.controllable, ...planEntities, ...Object.values(cfg.thermostats).map(t => t.entity),
+      ...Object.values(cfg.covers).map(c => c.entity), ...Object.values(cfg.timers).map(t => t.entity)]);
     // "L50 Ultra  L50 Ultra" → "L50 Ultra"; a configured name always wins
     const nameOf = (e: any) => names.get(e.entity_id) ?? String(e.attributes?.friendly_name ?? e.entity_id).replace(/\s+/g, ' ').replace(/^(.+?) \1$/, '$1');
 
@@ -187,6 +204,25 @@ export default defineIntegration({
             buttons: items.some(i => i.status === 'completed') ? [{ label: 'Clear finished', action: 'todo_clear', args: { entity_id: t.entity } }] : undefined,
             add: { placeholder: 'New item…', action: 'todo_add', args: { entity_id: t.entity }, max: 255, check: true },
             summary: { label: title, icon: 'tag', value: String(left), sub: left === 1 ? 'thing left' : 'things left' } };
+        },
+      };
+    }
+
+    // ── timers: a line to type a duration into starts it (hh:mm:ss, as Home Assistant's timer.start wants); Cancel
+    // shows while it's running or paused, and the time left is the card's note, read off `finishes_at`/`remaining`
+    const hms = (s: string) => { const [h, m, sec] = s.split(':').map(Number); return ((h * 60 + m) * 60 + (sec || 0)) * 1000; };
+    for (const [key, t] of Object.entries(cfg.timers)) {
+      widgets[key] = {
+        title: t.title ?? 'Timer', interval: 5000, card: 'controls',
+        async fetch() {
+          const e = (await states()).find(s => s.entity_id === t.entity);
+          if (!e) throw new Error(`${t.entity} not found`);
+          const a = e.attributes ?? {}, title = t.title ?? nameOf(e);
+          const note = e.state === 'active' && typeof a.finishes_at === 'string' ? `${fmt.span(Math.max(0, Date.parse(a.finishes_at) - Date.now()))} left`
+            : e.state === 'paused' && typeof a.remaining === 'string' ? `${fmt.span(hms(a.remaining))} left, paused` : undefined;
+          return { type: 'controls', title, icon: 'clock', href: cfg.href, note, items: [],
+            add: { placeholder: 'Start for… (hh:mm:ss)', action: 'timer_start', args: { entity_id: t.entity }, arg: 'duration', max: 8 },
+            buttons: e.state !== 'idle' ? [{ label: 'Cancel', action: 'timer_cancel', args: { entity_id: t.entity } }] : undefined };
         },
       };
     }
@@ -308,6 +344,47 @@ export default defineIntegration({
       if (preset_mode) await call('climate', 'set_preset_mode', { entity_id, preset_mode });
     }
 
+    // ── covers: Open, Close, Stop, and a slider for position if the entity reports one. Only a cover.* entity listed
+    // under `covers` (never any other, even one shown read-only in `cards`), and only the four services above.
+    function coverCard(e: any, c: { title?: string }): ControlsCard {
+      const title = c.title ?? nameOf(e), sub = said(e), tone = toneOf(e), pos = num(e.attributes?.current_position);
+      const items: Control[] = [
+        { id: `${e.entity_id}:open`, label: 'Open', sub, tone, kind: 'button', value: 'Open', action: 'cover', args: { entity_id: e.entity_id, service: 'open_cover' } },
+        { id: `${e.entity_id}:close`, label: 'Close', kind: 'button', value: 'Close', action: 'cover', args: { entity_id: e.entity_id, service: 'close_cover' } },
+        { id: `${e.entity_id}:stop`, label: 'Stop', kind: 'button', value: 'Stop', action: 'cover', args: { entity_id: e.entity_id, service: 'stop_cover' } },
+      ];
+      if (pos != null) items.push({ id: `${e.entity_id}:position`, label: 'Position', kind: 'slider', value: pos, min: 0, max: 100, step: 1, action: 'cover', args: { entity_id: e.entity_id, service: 'set_cover_position' } });
+      return { type: 'controls', title, icon: iconOf(e) ?? 'door', href: cfg.href, items };
+    }
+    for (const [key, c] of Object.entries(cfg.covers)) {
+      widgets[key] = {
+        title: c.title ?? 'Cover', interval: 5000, card: 'controls',
+        async fetch() {
+          const e = (await states()).find(s => s.entity_id === c.entity);
+          if (!e) throw new Error(`${c.entity} not found`);
+          return coverCard(e, c);
+        },
+      };
+    }
+    async function cover(entity_id: string, service: string, value?: number) {
+      if (!allowed.has(entity_id) || !entity_id.startsWith('cover.')) throw new Error(`${entity_id} isn't a cover on the page`);
+      if (!OK.cover.includes(service)) throw new Error(`cover.${service} isn't something Valet's buttons do`);
+      if (service === 'set_cover_position') {
+        if (value == null) throw new Error('what position?');
+        await call('cover', service, { entity_id, position: value });
+      } else await call('cover', service, { entity_id });
+    }
+
+    // ── timers: Start (the add line's typed duration) and Cancel. Only a timer.* entity listed under `timers`.
+    async function timer(entity_id: string, service: string, duration?: string) {
+      if (!allowed.has(entity_id) || !entity_id.startsWith('timer.')) throw new Error(`${entity_id} isn't a timer on the page`);
+      if (!OK.timer.includes(service)) throw new Error(`timer.${service} isn't something Valet's buttons do`);
+      if (service === 'start') {
+        if (!duration || !/^\d{1,2}:\d\d:\d\d$/.test(duration)) throw new Error('duration must be hh:mm:ss, e.g. 00:05:00');
+        await call('timer', 'start', { entity_id, duration });
+      } else await call('timer', 'cancel', { entity_id });
+    }
+
     async function set(entity_id: string, value: boolean) {
       if (!allowed.has(entity_id)) throw new Error(`${entity_id} isn't on the page or in controllable`);
       const [domain] = entity_id.split('.');
@@ -317,9 +394,6 @@ export default defineIntegration({
       if (!allowed.has(entity_id)) throw new Error(`${entity_id} isn't on the page or in controllable`);
       const [domain] = entity_id.split('.');
       const svc = service ?? (domain === 'automation' ? 'trigger' : domain === 'button' || domain === 'input_button' ? 'press' : 'turn_on');
-      // only what the page's buttons do: never an arbitrary service (unlock, open_cover…) on something shown on a card
-      const OK: Record<string, string[]> = { vacuum: ['start', 'pause', 'return_to_base', 'locate'], button: ['press'], input_button: ['press'],
-        automation: ['trigger'], scene: ['turn_on'], script: ['turn_on'] };
       if (!OK[domain]?.includes(svc)) throw new Error(`${domain}.${svc} isn't something Valet's buttons do`);
       await call(domain, svc, { entity_id });
     }
@@ -401,6 +475,13 @@ export default defineIntegration({
           async run({ entity_id }) { listed(entity_id); await call('todo', 'remove_completed_items', { entity_id }); } },
         climate: { description: 'Set a thermostat: target temperature, HVAC mode or preset', input: z.object({ entity_id: z.string(), temperature: z.number().optional(), hvac_mode: z.string().optional(), preset_mode: z.string().optional() }),
           run: ({ entity_id, ...change }) => climate(entity_id, change) },
+        cover: { description: 'Open, close, stop a cover, or set its position (0-100)', input: z.object({ entity_id: z.string(),
+            service: z.enum(['open_cover', 'close_cover', 'stop_cover', 'set_cover_position']), value: z.number().int().min(0).max(100).optional() }),
+          run: ({ entity_id, service, value }) => cover(entity_id, service, value) },
+        timer_start: { description: 'Start a timer for a duration', input: z.object({ entity_id: z.string(), duration: z.string().regex(/^\d{1,2}:\d\d:\d\d$/, 'Use hh:mm:ss, e.g. 00:05:00') }),
+          run: ({ entity_id, duration }) => timer(entity_id, 'start', duration) },
+        timer_cancel: { description: 'Cancel a timer', input: z.object({ entity_id: z.string() }),
+          run: ({ entity_id }) => timer(entity_id, 'cancel') },
         vacuum: { description: 'Robot vacuum: start, pause, dock, locate, clean some rooms, or set suction',
           input: z.object({ entity_id: z.string(), command: z.enum(['start', 'pause', 'dock', 'locate', 'clean_rooms', 'fan_speed']),
             rooms: z.array(z.number().int()).optional(), fan_speed: z.string().optional() }),
@@ -430,7 +511,9 @@ export default defineIntegration({
             return {
               data: hits.map(s => ({ entity_id: s.entity_id, name: s.attributes?.friendly_name, state: readable(s.state), unit: s.attributes?.unit_of_measurement,
                 brightnessPct: s.attributes?.brightness != null ? Math.round(s.attributes.brightness / 2.55) : undefined, controllable: allowed.has(s.entity_id),
-                ...(s.entity_id.startsWith('climate.') ? { current: s.attributes?.current_temperature, target: s.attributes?.temperature, hvac_modes: s.attributes?.hvac_modes, preset_modes: s.attributes?.preset_modes } : {}) })),
+                ...(s.entity_id.startsWith('climate.') ? { current: s.attributes?.current_temperature, target: s.attributes?.temperature, hvac_modes: s.attributes?.hvac_modes, preset_modes: s.attributes?.preset_modes } : {}),
+                ...(s.entity_id.startsWith('cover.') ? { position: s.attributes?.current_position } : {}),
+                ...(s.entity_id.startsWith('timer.') ? { remaining: s.attributes?.remaining, duration: s.attributes?.duration } : {}) })),
               card: hits.length ? { type: 'controls', title: 'Home', icon: 'home', items: hits.slice(0, 12).map(control) } : { type: 'text', text: `Nothing matches “${query}”.` },
             };
           },
@@ -451,6 +534,40 @@ export default defineIntegration({
             await new Promise(r => setTimeout(r, 600));
             const s = (await states()).find(x => x.entity_id === entity_id);
             return { data: { entity_id, state: s?.state, temperature: s?.attributes?.temperature }, card: s ? await thermostat(s, Object.values(cfg.thermostats).find(t => t.entity === entity_id)) : undefined };
+          },
+        },
+        home_cover: {
+          label: 'Changed a cover',
+          async confirm({ entity_id, service }) {
+            const e = (await states()).find(x => x.entity_id === entity_id), name = e?.attributes?.friendly_name ?? entity_id;
+            const verb = { open_cover: 'Open', close_cover: 'Close', stop_cover: 'Stop', set_cover_position: 'Set the position of' }[service as string] ?? 'Change';
+            return { title: `${verb} ${name}?`, detail: e ? `It's ${said(e)} now` : undefined, icon: 'door', verb };
+          },
+          followUps: ['Which covers are open?'],
+          description: 'Open, close or stop a cover (blinds, a shade, a garage door), or set its position 0-100 if it reports one. Only a cover listed under `covers`.',
+          access: 'control',
+          input: z.object({ entity_id: z.string(), service: z.enum(['open_cover', 'close_cover', 'stop_cover', 'set_cover_position']), value: z.number().int().min(0).max(100).optional() }),
+          async run({ entity_id, service, value }) {
+            try { await cover(entity_id, service, value); } catch (e) { return { data: { error: (e as Error).message } }; }
+            await new Promise(r => setTimeout(r, 600));
+            const s = (await states()).find(x => x.entity_id === entity_id);
+            const entry = Object.values(cfg.covers).find(x => x.entity === entity_id);
+            return { data: { entity_id, state: s?.state, position: s?.attributes?.current_position }, card: s && entry ? coverCard(s, entry) : undefined };
+          },
+        },
+        home_timer: {
+          label: 'Changed a timer',
+          async confirm({ entity_id, service }) {
+            const e = (await states()).find(x => x.entity_id === entity_id), name = e?.attributes?.friendly_name ?? entity_id;
+            return { title: `${service === 'cancel' ? 'Cancel' : 'Start'} ${name}?`, detail: e ? `It's ${e.state} now` : undefined, icon: 'clock', verb: service === 'cancel' ? 'Cancel' : 'Start' };
+          },
+          description: 'Start a timer for a duration (hh:mm:ss) or cancel it. Only a timer listed under `timers`.',
+          access: 'control',
+          input: z.object({ entity_id: z.string(), service: z.enum(['start', 'cancel']), duration: z.string().optional() }),
+          async run({ entity_id, service, duration }) {
+            try { await timer(entity_id, service, duration); } catch (e) { return { data: { error: (e as Error).message } }; }
+            const s = (await states()).find(x => x.entity_id === entity_id);
+            return { data: { entity_id, state: s?.state, remaining: s?.attributes?.remaining } };
           },
         },
         home_control: {
